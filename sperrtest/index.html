@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="de-CH">
+<head>
+<meta name="robots" content="noindex, nofollow">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RudelBox Sperrtest</title>
+<style>
+  body { font: 17px/1.4 system-ui, sans-serif; margin: 0 auto; padding: 16px; max-width: 520px; background: #1b1a17; color: #fff; }
+  h1 { font-size: 22px; }
+  button { display: block; width: 100%; padding: 16px; margin: 10px 0; font: inherit; font-weight: 600; border: 0; border-radius: 12px; background: #c8102e; color: #fff; }
+  button.stopp { background: #55514a; }
+  #uhr { font-size: 48px; font-variant-numeric: tabular-nums; text-align: center; margin: 12px 0; }
+  pre { white-space: pre-wrap; background: #2b2925; padding: 12px; border-radius: 12px; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>RudelBox Sperrtest</h1>
+<p>Alle 10 Sekunden: dreimal kurz, einmal lang. Test starten, sperren, zählen, entsperren.</p>
+<button id="heute">1 · Wie heute (Timer plant Beeps)</button>
+<button id="spur">2 · Tonspur (5 Minuten am Stück)</button>
+<button id="wechsel">3 · Tonspur mit Spielwechsel (alle 30 s)</button>
+<button id="stopp" class="stopp">Stopp</button>
+<div id="uhr">0.0</div>
+<pre id="log">Noch kein Test gestartet.</pre>
+<script>
+const TAKT = 10, RATE = 22050
+const $ = id => document.getElementById(id)
+const audio = new Audio()
+let ctx = null, zeiger = null, modus = null, start = 0, geplantBis = 0, letzterTick = 0, versteckt = null, spurNr = 0, urls = [], zeilen = []
+
+function log(t) { zeilen.push(new Date().toLocaleTimeString('de-CH') + '  ' + t); $('log').textContent = zeilen.join('\n') }
+
+/** Beeps eines Takts: [Sekunde, Dauer, Frequenz], Töne wie in src/engine.ts. */
+const beeps = tief => [[TAKT - 3, .07, 1680], [TAKT - 2, .07, 1680], [TAKT - 1, .07, 1680], [TAKT, .72, tief ? 600 : 1000]]
+
+/** Erzeugt eine WAV-Datei mit Stille und Beeps. Das Schlusssignal klingt am Ende der Spur aus. */
+function baueSpur(sek, tief) {
+  const n = Math.round((sek + 1) * RATE), buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf)
+  const txt = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)))
+  txt(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); txt(8, 'WAVEfmt '); v.setUint32(16, 16, true)
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true)
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); txt(36, 'data'); v.setUint32(40, n * 2, true)
+  for (let t = 0; t < sek; t += TAKT) for (const [s, d, f] of beeps(tief)) {
+    const von = Math.round((t + s) * RATE), len = Math.round(d * RATE)
+    for (let i = 0; i < len && von + i < n; i++) {
+      const huelle = Math.min(1, i / (RATE * .004), (len - i) / (RATE * .008))
+      v.setInt16(44 + (von + i) * 2, Math.sin(2 * Math.PI * f * i / RATE) * huelle * 16000, true)
+    }
+  }
+  const u = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })); urls.push(u); return u
+}
+
+function beep(at, dauer, f) {
+  const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + Math.max(0, at)
+  o.frequency.value = f; g.gain.value = .5; o.connect(g).connect(ctx.destination); o.start(t); o.stop(t + dauer)
+}
+
+function tick() {
+  const jetzt = performance.now()
+  if (jetzt - letzterTick > 1500) log(`JavaScript stand ${((jetzt - letzterTick) / 1000).toFixed(1)} s still`)
+  letzterTick = jetzt
+  const v = (jetzt - start) / 1000
+  if (modus === 'heute') {
+    for (let k = Math.floor(geplantBis / TAKT); k * TAKT <= v + .4; k++) for (const [s, d, f] of beeps(false)) {
+      const at = k * TAKT + s
+      if (at > geplantBis && at <= v + .4) { if (at < v - .1) log(`Beep bei ${at} s kam ${(v - at).toFixed(1)} s zu spät`); beep(at - v, d, f) }
+    }
+    geplantBis = v + .4
+  }
+  $('uhr').textContent = (modus === 'heute' ? v : audio.currentTime).toFixed(1)
+}
+
+function stopp() {
+  clearInterval(zeiger); zeiger = null; modus = null; audio.onended = null; audio.pause()
+  if (ctx) { ctx.close(); ctx = null }
+  urls.forEach(u => URL.revokeObjectURL(u)); urls = []
+}
+
+function beginne(m, name) {
+  stopp(); zeilen = []; modus = m; start = letzterTick = performance.now(); geplantBis = 0; versteckt = null
+  log('Start: ' + name)
+  if (navigator.audioSession) { try { navigator.audioSession.type = 'playback' } catch {} }
+  zeiger = setInterval(tick, 50)
+}
+const spiele = () => audio.play().catch(e => log('FEHLER beim Abspielen: ' + e.name))
+
+$('heute').onclick = () => { beginne('heute', '1 Wie heute'); ctx = new (window.AudioContext || window.webkitAudioContext)(); ctx.resume(); ctx.onstatechange = () => ctx && log('Audio-Zustand: ' + ctx.state) }
+$('spur').onclick = () => { beginne('spur', '2 Tonspur'); audio.src = baueSpur(300, false); audio.onended = () => log('Spur zu Ende'); spiele() }
+$('wechsel').onclick = () => {
+  beginne('wechsel', '3 Spielwechsel'); spurNr = 0
+  const spuren = [baueSpur(30, false), baueSpur(30, true)]
+  audio.src = spuren[0]
+  audio.onended = () => { spurNr++; log(`Wechsel zu Spiel ${spurNr + 1}${document.hidden ? ' (gesperrt)' : ''}`); audio.src = spuren[spurNr % 2]; spiele() }
+  spiele()
+}
+$('stopp').onclick = () => { stopp(); log('Gestoppt') }
+audio.addEventListener('pause', () => { if (modus && modus !== 'heute' && !audio.ended) log('Wiedergabe wurde angehalten') })
+
+document.addEventListener('visibilitychange', () => {
+  if (!modus) return
+  if (document.hidden) { versteckt = { t: performance.now(), a: audio.currentTime, nr: spurNr }; log('Gesperrt / versteckt'); return }
+  if (!versteckt) return
+  const weg = (performance.now() - versteckt.t) / 1000
+  log(`Wieder sichtbar nach ${weg.toFixed(1)} s`)
+  if (modus !== 'heute') {
+    const lief = (spurNr - versteckt.nr) * 31 + audio.currentTime - versteckt.a
+    log(`Tonspur lief ${lief.toFixed(1)} s weiter → ${Math.abs(weg - lief) < 2 ? 'OK' : 'NICHT durchgelaufen'}`)
+  }
+})
+</script>
+</body>
+</html>
